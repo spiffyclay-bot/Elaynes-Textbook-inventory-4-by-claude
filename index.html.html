@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Book Inventory</title>
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<style>
+:root{color-scheme:light;--bg:#eef1ee;--card:#fff;--ink:#17231f;--mute:#56655f;--line:#c5cfca;--accent:#1f5c4a;--on:#fff}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#121917;--card:#1b2421;--ink:#e6eeea;--mute:#9db0a8;--line:#37463f;--accent:#7cc9ac;--on:#0d1a15}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+main{max-width:1000px;margin:auto;padding:16px}
+h1{font:700 2rem Georgia,serif;margin:8px 0;border-bottom:6px double var(--accent)}
+h2{font:700 1.15rem Georgia,serif;margin:0 0 10px}
+section{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:14px;margin:12px 0}
+input,select,button{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:4px;padding:8px}
+button{background:var(--accent);color:var(--on);border-color:var(--accent);cursor:pointer}
+button:disabled{opacity:.5;cursor:default}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0}
+.row input[type=text]{flex:1;min-width:180px}
+#reader,video{width:100%;max-width:480px}
+video{display:none;border-radius:4px}
+#status{position:sticky;top:0;z-index:2;background:var(--card);border-left:5px solid var(--accent);padding:10px;min-height:44px}
+#results button{display:block;width:100%;text-align:left;margin:6px 0;background:var(--card);color:var(--ink);border-color:var(--line)}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse;min-width:680px}
+th,td{text-align:left;padding:4px;border-bottom:1px solid var(--line)}
+td input{width:100%}
+.totals{font-weight:700;font-size:1.15rem}
+small{color:var(--mute)}
+</style>
+</head>
+<body>
+<main>
+<h1>Book Inventory</h1>
+<div id="status" role="status">Scan, photograph or search for a book to begin.</div>
+
+<section>
+<h2>Scan an ISBN barcode</h2>
+<div class="row">
+<button id="barStart">Start barcode camera</button>
+<button id="barStop" disabled>Stop</button>
+<label>Or use a photo <input type="file" id="barFile" accept="image/*" capture="environment"></label>
+</div>
+<div id="reader"></div>
+</section>
+
+<section>
+<h2>Read a spine or cover</h2>
+<div class="row">
+<button id="ocrStart">Start text camera</button>
+<button id="ocrSnap" disabled>Capture and read</button>
+<button id="ocrStop" disabled>Stop</button>
+<label>Text direction
+<select id="rotate">
+<option value="0">Horizontal</option>
+<option value="270">Spine reads top to bottom</option>
+<option value="90">Spine reads bottom to top</option>
+</select></label>
+<label>Or use a photo <input type="file" id="ocrFile" accept="image/*" capture="environment"></label>
+</div>
+<video id="video" playsinline muted></video>
+<div class="row">
+<input type="text" id="ocrText" placeholder="Detected text appears here. Fix any mistakes." aria-label="Detected text">
+<button id="ocrSearch">Search this text</button>
+</div>
+</section>
+
+<section>
+<h2>Look up by ISBN or title</h2>
+<form id="manual" class="row">
+<input type="text" id="query" placeholder="ISBN or title" aria-label="ISBN or title">
+<button>Look up</button>
+<button type="button" id="blank">Add blank row</button>
+</form>
+<div id="results"></div>
+</section>
+
+<section>
+<h2>Your books</h2>
+<div class="row"><span class="totals" id="totals"></span><button id="export">Export CSV</button></div>
+<div class="scroll">
+<table>
+<thead><tr><th>Title</th><th>Author</th><th>ISBN</th><th style="width:110px">Value ($)</th><th></th></tr></thead>
+<tbody id="rows"></tbody>
+</table>
+</div>
+<small>Books are saved in this browser only. Export a CSV to keep a backup.</small>
+</section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const say = msg => $('status').textContent = msg;
+const KEY = 'bookInventory.v1';
+let books = [];
+
+// Storage
+try {
+  books = JSON.parse(localStorage.getItem(KEY)) || [];
+} catch (e) { say('Saved books could not be loaded in this browser.'); }
+
+function save() {
+  try { localStorage.setItem(KEY, JSON.stringify(books)); }
+  catch (e) { say('Could not save. Export a CSV before closing this page.'); }
+}
+
+// ISBN checks
+const clean = s => String(s).replace(/[\s-]/g, '').toUpperCase();
+function validIsbn(s) {
+  if (/^\d{9}[\dX]$/.test(s))
+    return [...s].reduce((t, c, i) => t + (c === 'X' ? 10 : +c) * (10 - i), 0) % 11 === 0;
+  if (/^97[89]\d{10}$/.test(s))
+    return [...s].reduce((t, c, i) => t + +c * (i % 2 ? 3 : 1), 0) % 10 === 0;
+  return false;
+}
+
+// Lookups (Open Library, no key needed)
+let lastCall = 0;
+async function openLibrary(q) {
+  // Open Library asks anonymous users to stay near 1 request per second
+  const wait = Math.max(0, lastCall + 1000 - Date.now());
+  lastCall = Date.now() + wait;
+  await new Promise(done => setTimeout(done, wait));
+  const url = 'https://openlibrary.org/search.json?limit=5' +
+    '&fields=title,subtitle,author_name,isbn,editions,editions.title,editions.subtitle,editions.isbn' +
+    '&q=' + encodeURIComponent(q);
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(res.status === 429 ? 'Too many lookups. Wait a minute and try again.' : 'Open Library error ' + res.status);
+  return ((await res.json()).docs || []).map(doc => {
+    const ed = doc.editions?.docs?.[0] || {};
+    const ids = ed.isbn || doc.isbn || [];
+    return {
+      title: [ed.title || doc.title, ed.title ? ed.subtitle : doc.subtitle].filter(Boolean).join(': '),
+      author: (doc.author_name || []).join(', '),
+      isbn: ids.find(i => i.length === 13) || ids[0] || '',
+      value: 0
+    };
+  });
+}
+
+function add(book) {
+  if (book.isbn && books.some(b => b.isbn === book.isbn) &&
+      !confirm('"' + book.title + '" is already listed. Add another copy?')) return;
+  books.push({ ...book });
+  save();
+  render();
+  say('Added: ' + (book.title || 'blank row'));
+}
+
+async function lookupIsbn(isbn) {
+  say('Looking up ISBN ' + isbn + '...');
+  try {
+    const found = await openLibrary('isbn:' + isbn);
+    if (found.length) add({ ...found[0], isbn });
+    else {
+      add({ title: '', author: '', isbn, value: 0 });
+      say('No match for ' + isbn + '. A row was added for you to fill in.');
+    }
+  } catch (e) { say(e.message + ' (ISBN ' + isbn + ')'); }
+}
+
+async function search(text) {
+  text = text.trim();
+  if (!text) return say('Enter an ISBN or title first.');
+  $('results').replaceChildren();
+  if (validIsbn(clean(text))) return lookupIsbn(clean(text));
+  if (/^[\d\s-]{9,}[\dXx]$/.test(text)) return say('That ISBN is not valid. Check the digits.');
+  say('Searching...');
+  try {
+    const found = await openLibrary(text);
+    if (!found.length) return say('No matches. Try fewer words, such as the title and author surname.');
+    found.forEach(book => {
+      const b = document.createElement('button');
+      b.textContent = `${book.title} by ${book.author || 'unknown author'} (${book.isbn || 'no ISBN'})`;
+      b.onclick = () => { add(book); $('results').replaceChildren(); };
+      $('results').append(b);
+    });
+    say('Choose the matching book below.');
+    $('results').scrollIntoView({ block: 'nearest' });
+  } catch (e) { say(e.message); }
+}
+$('manual').onsubmit = e => { e.preventDefault(); search($('query').value); };
+$('blank').onclick = () => add({ title: '', author: '', isbn: '', value: 0 });
+
+// Barcode scanner
+let scanner, scanning = false;
+function getScanner() {
+  if (!window.Html5Qrcode) throw new Error('Barcode library did not load. Check your connection.');
+  const F = Html5QrcodeSupportedFormats;
+  return scanner ||= new Html5Qrcode('reader', { formatsToSupport: [F.EAN_13, F.CODE_128, F.CODE_39] });
+}
+async function stopBarcode() {
+  if (!scanning) return;
+  scanning = false;
+  await scanner.stop();
+  scanner.clear();
+  $('barStart').disabled = false;
+  $('barStop').disabled = true;
+}
+$('barStart').onclick = async () => {
+  stopOcr();
+  $('barStart').disabled = true;
+  try {
+    let done = false;
+    await getScanner().start(
+      { facingMode: 'environment' },
+      { fps: 10, qrbox: (w, h) => ({ width: Math.floor(w * .85), height: Math.floor(h * .45) }) },
+      async code => {
+        code = clean(code);
+        if (done || !validIsbn(code)) return;
+        done = true;
+        await stopBarcode();
+        lookupIsbn(code);
+      });
+    scanning = true;
+    $('barStop').disabled = false;
+    say('Hold the barcode inside the box.');
+  } catch (e) {
+    $('barStart').disabled = false;
+    say('Camera unavailable: ' + (e.message || e) + '. Try the photo option.');
+  }
+};
+$('barStop').onclick = stopBarcode;
+$('barFile').onchange = async e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  try {
+    await stopBarcode();
+    const code = clean(await getScanner().scanFile(file, false));
+    if (validIsbn(code)) lookupIsbn(code);
+    else say('That barcode is not an ISBN. Look for the one starting 978 or 979.');
+  } catch (err) { say('No barcode found. Take a closer, sharper photo.'); }
+  e.target.value = '';
+};
+
+// Text (OCR) scanner
+let stream, worker;
+function stopOcr() {
+  stream?.getTracks().forEach(t => t.stop());
+  stream = null;
+  $('video').style.display = 'none';
+  $('ocrStart').disabled = false;
+  $('ocrSnap').disabled = $('ocrStop').disabled = true;
+}
+$('ocrStart').onclick = async () => {
+  try {
+    await stopBarcode();
+    $('ocrStart').disabled = true;
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1920 } } });
+    $('video').srcObject = stream;
+    $('video').style.display = 'block';
+    await $('video').play();
+    $('ocrSnap').disabled = $('ocrStop').disabled = false;
+    say('Fill the frame with one spine or cover, then capture.');
+  } catch (e) {
+    stopOcr();
+    say('Camera unavailable: ' + e.message + '. Try the photo option.');
+  }
+};
+$('ocrStop').onclick = stopOcr;
+
+function toCanvas(source, w, h) {
+  const deg = +$('rotate').value, scale = Math.min(1, 1600 / Math.max(w, h));
+  const c = document.createElement('canvas'), x = c.getContext('2d');
+  w *= scale; h *= scale;
+  c.width = deg ? h : w;
+  c.height = deg ? w : h;
+  x.filter = 'grayscale(1) contrast(1.4)';
+  x.translate(c.width / 2, c.height / 2);
+  x.rotate(deg * Math.PI / 180);
+  x.drawImage(source, -w / 2, -h / 2, w, h);
+  return c;
+}
+async function readText(canvas) {
+  if (!window.Tesseract) return say('Text reader did not load. Check your connection.');
+  say('Reading text... the first run takes longer.');
+  $('ocrSnap').disabled = true;
+  try {
+    worker ||= await Tesseract.createWorker('eng');
+    const { data } = await worker.recognize(canvas);
+    const text = data.text.replace(/[^\p{L}\p{N}' ]+/gu, ' ')
+      .split(/\s+/).filter(w => w.length > 1).slice(0, 12).join(' ');
+    $('ocrText').value = text;
+    if (text) await search(text);
+    else say('No readable text. Try better light or another text direction.');
+  } catch (e) { say('Could not read the image: ' + (e.message || e)); }
+  $('ocrSnap').disabled = !stream;
+}
+$('ocrSnap').onclick = () => {
+  const v = $('video');
+  readText(toCanvas(v, v.videoWidth, v.videoHeight));
+};
+$('ocrFile').onchange = e => {
+  const file = e.target.files[0];
+  if (!file) return;
+  const img = new Image();
+  img.onload = () => { readText(toCanvas(img, img.width, img.height)); URL.revokeObjectURL(img.src); };
+  img.onerror = () => say('That image could not be opened.');
+  img.src = URL.createObjectURL(file);
+  e.target.value = '';
+};
+$('ocrSearch').onclick = () => search($('ocrText').value);
+
+// Table
+function totals() {
+  const sum = books.reduce((t, b) => t + (+b.value || 0), 0);
+  $('totals').textContent = `${books.length} book${books.length === 1 ? '' : 's'}, total ${sum.toLocaleString('en-US', { style: 'currency', currency: 'USD' })}`;
+}
+function render() {
+  $('rows').replaceChildren(...books.map((book, i) => {
+    const tr = document.createElement('tr');
+    for (const field of ['title', 'author', 'isbn', 'value']) {
+      const input = document.createElement('input');
+      input.type = field === 'value' ? 'number' : 'text';
+      if (field === 'value') { input.min = 0; input.step = '0.01'; }
+      input.value = book[field];
+      input.setAttribute('aria-label', field);
+      input.oninput = () => {
+        book[field] = field === 'value' ? Math.max(0, +input.value || 0) : input.value;
+        save();
+        totals();
+      };
+      tr.insertCell().append(input);
+    }
+    const del = document.createElement('button');
+    del.textContent = 'Remove';
+    del.onclick = () => {
+      if (!confirm('Remove "' + (book.title || 'this row') + '"?')) return;
+      books.splice(i, 1);
+      save();
+      render();
+    };
+    tr.insertCell().append(del);
+    return tr;
+  }));
+  totals();
+}
+
+// CSV export
+$('export').onclick = () => {
+  if (!books.length) return say('Add a book before exporting.');
+  const quote = s => '"' + String(s).replace(/"/g, '""') + '"';
+  // Stops text such as "=SUM(...)" from running as a formula
+  const text = s => quote(/^[=+\-@\t\r]/.test(s) ? "'" + s : s);
+  // ="978..." keeps the ISBN as text, including leading zeros
+  const isbn = s => { const c = clean(s); return /^[\dX]+$/.test(c) ? quote('="' + c + '"') : text(s); };
+  const lines = ['Title,Author,ISBN,Value (USD)',
+    ...books.map(b => [text(b.title), text(b.author), isbn(b.isbn), (+b.value || 0).toFixed(2)].join(','))];
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' }));
+  a.download = 'book-inventory.csv';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  say('CSV downloaded.');
+};
+
+render();
+</script>
+</body>
+</html>
